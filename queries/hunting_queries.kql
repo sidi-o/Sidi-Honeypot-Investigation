@@ -1,0 +1,282 @@
+// =====================================================================
+// corp-sidi honeypot investigation — KQL hunting queries
+// Microsoft Sentinel + Microsoft Defender for Endpoint (Advanced Hunting tables)
+// Incident window: t1 = 2026-11-26T01:25:05Z, t2 = 2026-11-27T02:00:31Z (UTC)
+// Run each block on its own.
+// =====================================================================
+
+
+// ---------------------------------------------------------------------
+// 1. Scoping — one row per attacker IP, both surfaces (RDP/SMB + MySQL)
+//    MySQL logs a "Connect" line before authentication: a connection is
+//    counted as successful only when its thread ID has no "Access denied".
+// ---------------------------------------------------------------------
+let t1 = datetime("2026-11-26T01:25:05Z");
+let t2 = datetime("2026-11-27T02:00:31Z");
+let win = DeviceLogonEvents
+    | where TimeGenerated between (t1 .. t2) and DeviceName =~ "corp-sidi"
+    | where isnotempty(RemoteIP) and RemoteIP !in ("-", "10.0.8.7")
+    | summarize Fails = countif(ActionType == "LogonFailed"),
+                Success = countif(ActionType == "LogonSuccess")
+                by IP = RemoteIP
+    | extend Surface = "RDP/SMB";
+let db = MySQLAudit_CL
+    | where TimeGenerated between (t1 .. t2) and _ResourceId endswith "corp-sidi"
+    | where RawData has "Connect"
+    | extend IP = extract(@"@'?([0-9A-Fa-f\.:]+)'?", 1, RawData),
+             ThreadId = toint(extract(@"Z\s+(\d+)\s+Connect", 1, RawData))
+    | where isnotempty(IP) and IP !in ("localhost", "127.0.0.1", "::1")
+    | summarize Denied = countif(RawData has "Access denied")
+                by IP, ThreadId, Day = bin(TimeGenerated, 1d)
+    | summarize Fails = countif(Denied > 0), Success = countif(Denied == 0) by IP
+    | extend Surface = "MySQL";
+union win, db
+| project IP, Surface, Fails, Success
+| order by Success desc, Fails desc
+
+
+// ---------------------------------------------------------------------
+// 2. Incident window — first and last malicious activity per table
+// ---------------------------------------------------------------------
+let t1 = datetime("2026-11-26T01:25:05Z");
+let t2 = datetime("2026-11-27T02:00:31Z");
+union
+ (DeviceLogonEvents | where TimeGenerated between (t1 .. t2) and DeviceName =~ "corp-sidi" and isnotempty(RemoteIP) | extend Src = "Logon"),
+ (DeviceProcessEvents | where TimeGenerated between (t1 .. t2) and DeviceName =~ "corp-sidi" and AccountName in~ ("mainsystem", "administrator") | extend Src = "Process"),
+ (MySQLAudit_CL | where TimeGenerated between (t1 .. t2) and _ResourceId endswith "corp-sidi" and RawData has "'root'@" and RawData !has "localhost" | extend Src = "MySQL")
+| summarize First = min(TimeGenerated), Last = max(TimeGenerated) by Src
+
+
+// ---------------------------------------------------------------------
+// 3. Impact — destructive MySQL statements
+// ---------------------------------------------------------------------
+let t1 = datetime("2026-11-26T01:25:05Z");
+let t2 = datetime("2026-11-27T02:00:31Z");
+MySQLAudit_CL
+| where TimeGenerated between (t1 .. t2) and _ResourceId endswith "corp-sidi" and RawData has "Query"
+| extend Query = extract(@"Query\s+(.*)$", 1, replace_string(RawData, "\t", " "))
+| where Query has_any ("DROP", "DELETE", "RENAME", "TRUNCATE", "INSERT", "CREATE", "OUTFILE")
+| project TimeGenerated, Query, RawData
+| sort by TimeGenerated asc
+
+
+// ---------------------------------------------------------------------
+// 4. Impact — mass file changes (encryption check)
+// ---------------------------------------------------------------------
+let t1 = datetime("2026-11-26T01:25:05Z");
+let t2 = datetime("2026-11-27T02:00:31Z");
+DeviceFileEvents
+| where TimeGenerated between (t1 .. t2) and DeviceName =~ "corp-sidi"
+| where ActionType in ("FileRenamed", "FileModified", "FileDeleted")
+| summarize n = count() by bin(TimeGenerated, 5m), InitiatingProcessFileName
+| where n > 10
+| order by n desc
+
+
+// ---------------------------------------------------------------------
+// 5. IOC sweep — did the attacker IPs reach other devices?
+// ---------------------------------------------------------------------
+let t1 = datetime("2026-11-26T01:25:05Z");
+let t2 = datetime("2026-11-27T02:00:31Z");
+let ips = dynamic(["20.14.161.243","185.100.234.55","94.26.68.54","77.237.172.31","80.94.95.83","78.195.127.124","77.90.185.21","213.209.159.115","34.53.232.23"]);
+union isfuzzy=true DeviceLogonEvents, DeviceNetworkEvents
+| where TimeGenerated between (t1 .. t2)
+| where RemoteIP in (ips) or RemoteIP startswith "64.89.163."
+| where ActionType in ("LogonSuccess", "LogonFailed", "InboundConnectionAccepted")
+| summarize Events = count(),
+            FirstSeen = min(TimeGenerated),
+            LastSeen = max(TimeGenerated),
+            OtherDevices = dcountif(DeviceName, DeviceName !~ "corp-sidi")
+            by RemoteIP, ActionType
+| order by FirstSeen asc
+
+
+// ---------------------------------------------------------------------
+// 6. File IOCs and SHA256
+// ---------------------------------------------------------------------
+let t1 = datetime("2026-11-26T01:25:05Z");
+let t2 = datetime("2026-11-27T02:00:31Z");
+DeviceFileEvents
+| where TimeGenerated between (t1 .. t2)
+| where FileName in~ ("masscan.exe", "Massscan_clean.exe", "Hidden User Creator.bat", "Defender(Disable).reg",
+                      "GUI_Masscan-master.zip", "nmap-7.993-setup.exe", "npcap-1.90.exe")
+| project TimeGenerated, DeviceName, ActionType, FileName, FolderPath, SHA256, InitiatingProcessAccountName
+
+
+// ---------------------------------------------------------------------
+// 7. Attacker process chain
+// ---------------------------------------------------------------------
+let t1 = datetime("2026-11-26T01:25:05Z");
+let t2 = datetime("2026-11-27T02:00:31Z");
+DeviceProcessEvents
+| where TimeGenerated between (t1 .. t2) and DeviceName =~ "corp-sidi"
+| where FileName in~ ("cmd.exe", "net.exe", "reg.exe", "regedit.exe", "masscan.exe", "Massscan_clean.exe",
+                      "nmap-7.993-setup.exe", "npcap-1.90.exe", "Notepad.exe")
+| where AccountName in~ ("administrator", "mainsystem")
+| project TimeGenerated, AccountName, FileName, ProcessCommandLine, InitiatingProcessCommandLine
+| order by TimeGenerated asc
+
+
+// ---------------------------------------------------------------------
+// 8. RECOVER_YOUR_DATA database activity
+// ---------------------------------------------------------------------
+let t1 = datetime("2026-11-26T01:25:05Z");
+let t2 = datetime("2026-11-27T02:00:31Z");
+MySQLAudit_CL
+| where TimeGenerated between (t1 .. t2) and _ResourceId endswith "corp-sidi"
+| where RawData has_any ("RECOVER_YOUR_DATA", "SHOW DATABASES")
+| extend Query = extract(@"Query\s+(.*)$", 1, replace_string(RawData, "\t", " "))
+| project TimeGenerated, Query, RawData
+
+
+// ---------------------------------------------------------------------
+// 9. Root cause — guess-then-success pattern per IP and account
+// ---------------------------------------------------------------------
+let t1 = datetime("2026-11-26T01:25:05Z");
+let t2 = datetime("2026-11-27T02:00:31Z");
+DeviceLogonEvents
+| where TimeGenerated between (t1 .. t2) and DeviceName =~ "corp-sidi"
+| where isnotempty(RemoteIP) and RemoteIP !in ("-", "10.0.8.7")
+| summarize Fails = countif(ActionType == "LogonFailed"),
+            Success = countif(ActionType == "LogonSuccess"),
+            FirstSuccess = minif(TimeGenerated, ActionType == "LogonSuccess"),
+            Types = make_set(LogonType)
+            by RemoteIP, AccountName
+| order by Success desc, Fails desc
+
+
+// ---------------------------------------------------------------------
+// 10. Root cause — internet exposure of RDP (3389) and MySQL (3306)
+// ---------------------------------------------------------------------
+let t1 = datetime("2026-11-26T01:25:05Z");
+let t2 = datetime("2026-11-27T02:00:31Z");
+DeviceNetworkEvents
+| where TimeGenerated between (t1 .. t2) and DeviceName =~ "corp-sidi"
+| where ActionType == "InboundConnectionAccepted" and LocalPort in (3389, 3306)
+| summarize Connections = count(), UniqueIPs = dcount(RemoteIP),
+            FirstSeen = min(TimeGenerated), LastSeen = max(TimeGenerated)
+            by LocalPort
+
+
+// ---------------------------------------------------------------------
+// 11. Tool download sources (FileOriginUrl)
+// ---------------------------------------------------------------------
+let t1 = datetime("2026-11-26T01:25:05Z");
+let t2 = datetime("2026-11-27T02:00:31Z");
+DeviceFileEvents
+| where TimeGenerated between (t1 .. t2) and DeviceName =~ "corp-sidi" and InitiatingProcessAccountName =~ "mainsystem"
+| where FileName in~ ("nmap-7.993-setup.exe", "GUI_Masscan-master.zip")
+| project TimeGenerated, FileName, FileOriginUrl, FileOriginReferrerUrl, FileOriginIP
+
+
+// ---------------------------------------------------------------------
+// 12. Outbound protocol inspections during the attacker session
+//     (Microsoft, Google and Azure noise excluded)
+// ---------------------------------------------------------------------
+let t1 = datetime("2026-11-26T14:20:00Z");
+let t2 = datetime("2026-11-26T14:40:00Z");
+DeviceNetworkEvents
+| where TimeGenerated between (t1 .. t2) and DeviceName =~ "corp-sidi"
+| where ActionType endswith "Inspected"
+| extend AF = parse_json(AdditionalFields)
+| extend Direction = tostring(AF.direction),
+         Name = coalesce(tostring(AF.query), tostring(AF.server_name), tostring(AF.host)),
+         Uri = tostring(AF.uri)
+| where Direction == "Out" and isnotempty(Name)
+| where not(Name has_any ("microsoft", "msn", "bing", "windows", "edge", "live", "azure",
+                          "azureedge", "azurefd", "akamaized", "msftstatic", "msftconnecttest",
+                          "msftncsi", "clarity", "scorecardresearch", "google", "googleapis",
+                          "googleusercontent", "digicert",
+                          "sfx", "office", "windowsupdate", "microsoftapp", "microsoftonline", "bingapis"))
+| where Name !startswith "168.63.129.16"
+| project TimeGenerated, ActionType, Name, RemoteIP, Uri
+| order by TimeGenerated asc
+
+
+// ---------------------------------------------------------------------
+// 13. masscan network traffic — expected Count = 0
+//     masscan sends raw packets through Npcap, which most likely bypasses
+//     the network stack MDE monitors.
+// ---------------------------------------------------------------------
+let t1 = datetime("2026-11-26T01:25:05Z");
+let t2 = datetime("2026-11-27T02:00:31Z");
+DeviceNetworkEvents
+| where TimeGenerated between (t1 .. t2) and DeviceName =~ "corp-sidi"
+| where RemotePort == 3389
+| where InitiatingProcessFileName in~ ("masscan.exe", "Massscan_clean.exe")
+| summarize Count = count(), Targets = dcount(RemoteIP)
+
+
+// ---------------------------------------------------------------------
+// 14. masscan files — target list size and empty outputs
+// ---------------------------------------------------------------------
+let t1 = datetime("2026-11-26T01:25:05Z");
+let t2 = datetime("2026-11-27T02:00:31Z");
+DeviceFileEvents
+| where TimeGenerated between (t1 .. t2) and DeviceName =~ "corp-sidi"
+| where FileName in~ ("Output.txt", "Input.txt", "IPs.txt")
+| project TimeGenerated, ActionType, FileName, FolderPath, FileSize, InitiatingProcessFileName
+
+
+// ---------------------------------------------------------------------
+// 15. Remediation evidence — account deletions and Defender scan
+// ---------------------------------------------------------------------
+let t2 = datetime("2026-11-27T02:00:31Z");
+DeviceEvents
+| where TimeGenerated between (t2 .. (t2 + 24h)) and DeviceName =~ "corp-sidi"
+| where ActionType in ("UserAccountDeleted", "UserAccountRemovedFromLocalGroup",
+                       "AntivirusScanCompleted", "AntivirusScanCancelled", "AntivirusDetection")
+| project TimeGenerated, ActionType, AccountName, InitiatingProcessAccountName, AdditionalFields
+| order by TimeGenerated asc
+
+
+// ---------------------------------------------------------------------
+// 16. Verify eradication — 24 h after the incident window
+// ---------------------------------------------------------------------
+let t2 = datetime("2026-11-27T02:00:31Z");
+union isfuzzy=true DeviceLogonEvents, DeviceProcessEvents, DeviceFileEvents, DeviceRegistryEvents
+| where TimeGenerated between (t2 .. (t2 + 24h)) and DeviceName =~ "corp-sidi"
+| where AccountName =~ "mainsystem" or InitiatingProcessAccountName =~ "mainsystem"
+     or (isnotempty(RemoteIP) and RemoteIP != "-")
+| project TimeGenerated, Type, ActionType, AccountName, RemoteIP, FileName, RegistryKey
+| order by TimeGenerated asc
+
+let t2 = datetime("2026-11-27T02:00:31Z");
+DeviceLogonEvents
+| where TimeGenerated between (t2 .. (t2 + 24h)) and DeviceName =~ "corp-sidi"
+| where AccountName in~ ("mainsystem", "administrator")
+     or RemoteIP in ("20.14.161.243", "185.100.234.55", "94.26.68.54", "77.237.172.31")
+| summarize count() by AccountName, RemoteIP, ActionType
+
+
+// =====================================================================
+// Detection rules — deployed form (rolling window, all devices).
+// Backtest: replace ago() with "between (t1 .. t2)" and add DeviceName =~ "corp-sidi".
+// Backtest results: rule A = 4 commands, rule B = 2 IPs, rule C = 6 statements.
+// =====================================================================
+
+// Rule A — new or hidden local admin account
+DeviceProcessEvents
+| where TimeGenerated > ago(1h)
+| where ProcessCommandLine has_all ("net", "user", "/add")
+     or ProcessCommandLine has_all ("localgroup", "administrators", "/add")
+     or ProcessCommandLine has @"SpecialAccounts\Userlist"
+| project TimeGenerated, DeviceName, AccountName, FileName, ProcessCommandLine, InitiatingProcessCommandLine
+
+
+// Rule B — external logon success after repeated failures (password guessing)
+DeviceLogonEvents
+| where TimeGenerated > ago(1d)
+| where isnotempty(RemoteIP) and RemoteIP != "-" and not(ipv4_is_private(RemoteIP))
+| summarize Fails = countif(ActionType == "LogonFailed"),
+            Succ = countif(ActionType == "LogonSuccess")
+            by RemoteIP, DeviceName
+| where Fails >= 5 and Succ > 0
+
+
+// Rule C — MySQL ransom or destructive statements
+MySQLAudit_CL
+| where TimeGenerated > ago(1h)
+| where RawData has_any ("RECOVER_YOUR_DATA", "README", "WARNING", "DROP")
+| extend Query = extract(@"Query\s+(.*)$", 1, replace_string(RawData, "\t", " "))
+| project TimeGenerated, _ResourceId, Query, RawData
