@@ -249,6 +249,41 @@ DeviceLogonEvents
 | summarize count() by AccountName, RemoteIP, ActionType
 
 
+// ---------------------------------------------------------------------
+// 17. Activity in the 77.237.172.31 session (Administrator, after the 17:31Z Unlock)
+//     Result: only rdpclip and Windows/Edge/OneDrive background tasks,
+//     outbound connections to Microsoft and Akamai only: no attacker action.
+// ---------------------------------------------------------------------
+let t1 = datetime("2026-11-26T17:31:00Z");
+let t2 = datetime("2026-11-27T02:00:31Z");
+union isfuzzy=true DeviceLogonEvents, DeviceProcessEvents, DeviceFileEvents, DeviceRegistryEvents, DeviceNetworkEvents
+| where TimeGenerated between (t1 .. t2) and DeviceName =~ "corp-sidi"
+| where AccountName =~ "administrator" or InitiatingProcessAccountName =~ "administrator"
+| summarize Events = count(), First = min(TimeGenerated), Last = max(TimeGenerated) by Type, ActionType
+| order by First asc
+
+
+// ---------------------------------------------------------------------
+// 18. Incidents and alerts raised by the rules deployed during the lab
+//     Result: Cyber-Defense-Sidi at 14:53 (Paris) for 20.14.161.243;
+//     Cyber-Defense-Sidi-MySQL at 05:25, false positive (empty Connect line).
+// ---------------------------------------------------------------------
+let t1 = datetime("2026-11-26T01:25:05Z");
+let t2 = datetime("2026-11-27T02:00:31Z");
+SecurityIncident
+| where Title startswith "Cyber-Defense-Sidi"
+| summarize arg_max(TimeGenerated, *) by IncidentNumber
+| where CreatedTime between (t1 .. t2)
+| project CreatedTime, IncidentNumber, Title, Severity, Status
+| order by CreatedTime asc
+
+// Entities and query window of each alert
+SecurityAlert
+| where AlertName startswith "Cyber-Defense-Sidi"
+| where TimeGenerated between (datetime("2026-11-26T01:25:05Z") .. datetime("2026-11-27T02:00:31Z"))
+| project TimeGenerated, AlertName, Entities, ExtendedProperties
+
+
 // =====================================================================
 // Detection rules — deployed form (rolling window, all devices).
 // Backtest: replace ago() with "between (t1 .. t2)" and add DeviceName =~ "corp-sidi".

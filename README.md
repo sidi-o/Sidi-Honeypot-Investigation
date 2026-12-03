@@ -13,6 +13,7 @@ Investigation of an intentionally exposed Azure honeypot (Windows 11 + MySQL 8.0
 - **Defense evasion.** Defender real-time protection, cloud reporting and Smart App Control were turned off, and a Defender-disable `.reg` was imported.
 - **Scanning attempt.** The attacker downloaded nmap, Npcap and a masscan GUI from a public GitHub repository, built a 248 KB target list (most likely from ipdeny.com country IP blocks) and launched masscan on port 3389. Correlating file, process and network telemetry showed the scan left no recorded results.
 - **MySQL extortion attempt.** Separate automated bots logged in to the exposed MySQL server as `root` and created a database named `RECOVER_YOUR_DATA` six times, the signature of known MySQL extortion bots. No ransom note, table or data deletion was recorded in the available logs.
+- **Detection, measured.** Of the two Sentinel rules deployed before the attack, one raised an incident 10 minutes after the first successful RDP logon; the MySQL rule fired only on a false positive, and its 24-hour suppression hid the real intrusions. Three improved rules were written and backtested against the incident.
 - **Remediation, verified in the logs.** Both compromised accounts were deleted and a full Defender scan found no remaining threat. No attacker activity was seen in the following 24 hours.
 
 ## How the investigation was done
@@ -25,7 +26,7 @@ Investigation of an intentionally exposed Azure honeypot (Windows 11 + MySQL 8.0
 | Network analysis | DeviceNetworkEvents (protocol inspections) | DNS and HTTP activity of the attacker session, scan traffic |
 | Scope check | IOC sweep across the workspace | Same IPs hit other lab VMs: opportunistic, untargeted scanning |
 | Remediation proof | DeviceEvents | Account deletions and full antivirus scan, with timestamps |
-| Detection engineering | KQL analytics rules | Three rules, backtested against the incident |
+| Detection engineering | SecurityIncident, SecurityAlert, KQL analytics rules | What the deployed rules caught and missed; three improved rules, backtested against the incident |
 
 ## MITRE ATT&CK
 
