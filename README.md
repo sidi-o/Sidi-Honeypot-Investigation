@@ -4,6 +4,14 @@ Investigation of an intentionally exposed Azure honeypot (Windows 11 + MySQL 8.0
 
 > **Lab environment.** corp-sidi was a deliberately vulnerable VM in the LOG(N) Pacific Cyber Range Capstone. No production or personal data was involved. Passwords and other participants' data are redacted.
 
+## Lab architecture
+
+![Lab architecture](images/architecture.png)
+
+The VM was exposed on RDP, SMB and MySQL. Two log pipelines fed the investigation: the MySQL general log through the Azure Monitor Agent (`MySQLAudit_CL`), and Defender for Endpoint device telemetry (`Device*` tables), plus the pre/post-breach investigation packages used for the DFIR report.
+
+## Attack chain
+
 ![Attack chain](images/attack_chain.png)
 
 ## Key findings
@@ -55,6 +63,7 @@ Investigation of an intentionally exposed Azure honeypot (Windows 11 + MySQL 8.0
 | `reports/Incident_Report_corp-sidi.pdf` | Full incident report: timeline, IOCs with SHA256, root cause, response, detection rules (Europe/Paris time) |
 | `reports/DFIR_corp-sidi.pdf` | Pre/post-breach comparison of the MDE investigation packages (UTC) |
 | `queries/hunting_queries.kql` | Every KQL query used in the investigation, grouped by question |
+| `images/architecture.png` | Lab architecture: exposure path and telemetry pipeline |
 | `images/attack_chain.png` | Attack chain diagram |
 
 ## Skills demonstrated
